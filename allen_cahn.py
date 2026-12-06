@@ -163,6 +163,49 @@ def l2_error(u, exact):
     return float(np.sqrt(np.mean(difference**2)))
 
 
+def max_error(u, exact):
+    """Return the max-norm error max|u - exact| over the grid points.
+
+    `exact` may be a single number or an array the same length as u.
+    """
+    u = to_vector(u, "u")
+    exact = np.broadcast_to(np.asarray(exact, dtype=float), u.shape)
+    if not np.all(np.isfinite(exact)):
+        raise ValueError("exact must contain only finite values.")
+    return float(np.max(np.abs(u - exact)))
+
+
+def fourier_amplification(n, eps, dt, k, method, delta=1e-8):
+    """Measure how much one step multiplies the Fourier mode k about u = 1.
+
+    We start from U_j = 1 + delta * cos(2*pi*k*x_j), take ONE time step,
+    and use the FFT to read off the size of mode k before and after.
+    The returned ratio G (with its sign) can be compared with linear theory.
+    """
+    x, _ = make_grid(n)
+    perturbation = delta * np.cos(2 * np.pi * k * x)
+    take_step = make_time_stepper(n, eps, dt, method)
+    new_u = take_step(1.0 + perturbation)
+
+    before = np.fft.fft(perturbation)[k].real
+    after = np.fft.fft(new_u - 1.0)[k].real
+    return float(after / before)
+
+
+def predicted_amplification(n, eps, dt, k, method):
+    """Linear-theory amplification factor G_k about u = +-1 (where f' = -2).
+
+    explicit:      G_k = 1 - dt * (q_k + 2)
+    semi-implicit: G_k = (1 - 2 dt) / (1 + dt * q_k)
+    with q_k = 4 eps^2 / h^2 * sin^2(pi k / n), so -q_k is a diffusion eigenvalue.
+    """
+    _, h = make_grid(n)
+    q_k = 4 * eps**2 / h**2 * np.sin(np.pi * k / n) ** 2
+    if method == "explicit":
+        return 1 - dt * (q_k + 2)
+    return (1 - 2 * dt) / (1 + dt * q_k)
+
+
 # ---------------------------------------------------------------------------
 # Time stepping
 # ---------------------------------------------------------------------------
