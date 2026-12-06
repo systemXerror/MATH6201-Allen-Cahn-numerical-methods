@@ -1,197 +1,353 @@
-"""MATH 6201: periodic 1D Allen–Cahn solvers.
-The grid is [0, 1); x=1 is identified with x=0.
+"""Solvers for the periodic one-dimensional Allen-Cahn equation.
+
+The equation is
+
+    du/dt = eps^2 * d2u/dx2 + u - u^3,    0 <= x < 1,
+
+with periodic boundaries, so u(0) = u(1).
+
+How the grid works
+------------------
+We use n equally spaced points x_0, x_1, ..., x_(n-1) with spacing h = 1/n.
+The point x = 1 is the same place as x = 0, so it is NOT stored twice.
+Because the grid wraps around, the left neighbour of the first point is the
+last point, and the right neighbour of the last point is the first point.
+
+The two time-stepping methods
+-----------------------------
+Let L be the diffusion matrix (eps^2 times the second-difference matrix) and
+R(u) = u - u^3 the reaction term. With time step dt:
+
+    explicit Euler:       u_new = u_old + dt * (L u_old + R(u_old) + f)
+    semi-implicit Euler:  (I - dt L) u_new = u_old + dt * (R(u_old) + f)
+
+Here f is an optional forcing ("source") term used only in the tests.
+The semi-implicit method treats diffusion with the NEW values (implicitly)
+and the reaction with the OLD values (explicitly).
 """
 
-from dataclasses import dataclass
-from numbers import Integral
-from typing import Callable, TypeAlias
+from dataclasses import dataclass, field
 
 import numpy as np
-from numpy.typing import ArrayLike, NDArray
-from scipy.sparse import csr_matrix, diags, eye
+from scipy.sparse import csr_matrix, identity
 from scipy.sparse.linalg import splu
 
-Array: TypeAlias = NDArray[np.float64]
-Source: TypeAlias = Callable[[float], ArrayLike]
-Advance: TypeAlias = Callable[[Array, ArrayLike], Array]
+# The two time-stepping methods this project compares.
+METHODS = ("explicit", "semi-implicit")
+
+# Safety limits used while a simulation runs (they are warnings, not theorems).
+ESCAPE_LIMIT = 2.0   # if max|u| goes above this, the run is marked "escaped"
+STOP_LIMIT = 10.0    # if max|u| goes above this, the run is stopped early
 
 
-def _positive_finite(value: float, name: str) -> None:
+# ---------------------------------------------------------------------------
+# Small input checks
+# ---------------------------------------------------------------------------
+
+def is_whole_number(value):
+    """Return True for ints (including NumPy ints), but not for True/False."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, (int, np.integer))
+
+
+def check_positive(value, name):
+    """Raise an error unless value is a finite number bigger than zero."""
     if not np.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive.")
 
 
-def _vector(values: ArrayLike, name: str, *, min_size: int = 1) -> Array:
-    result = np.asarray(values, dtype=float)
-    if result.ndim != 1 or result.size < min_size:
-        raise ValueError(f"{name} must be a one-dimensional array with at least {min_size} entries.")
-    if not np.all(np.isfinite(result)):
-        raise ValueError(f"{name} must contain only finite values.")
-    return result
-
-
-def _grid_size(n: int) -> int:
-    if isinstance(n, bool) or not isinstance(n, Integral):
+def check_grid_size(n):
+    """Raise an error unless n is a whole number of at least 3 points."""
+    if not is_whole_number(n):
         raise ValueError("n must be an integer.")
-    n = int(n)
     if n < 3:
         raise ValueError("Use at least three periodic nodes.")
-    return n
+    return int(n)
 
 
-def _step_source(source: ArrayLike, n: int) -> ArrayLike:
-    forcing = np.asarray(source, dtype=float)
-    if forcing.ndim != 0 and forcing.shape != (n,):
-        raise ValueError(f"source must be a scalar or a one-dimensional array of length {n}.")
-    return forcing
+def to_vector(values, name, min_size=1):
+    """Turn values into a 1-D float array and check it contains real numbers."""
+    array = np.asarray(values, dtype=float)
+    if array.ndim != 1 or array.size < min_size:
+        raise ValueError(
+            f"{name} must be a one-dimensional array with at least "
+            f"{min_size} entries."
+        )
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} must contain only finite values.")
+    return array
 
 
-def grid(n: int) -> tuple[Array, float]:  
-    """Return n distinct periodic nodes and their spacing."""
-    n = _grid_size(n)
-    return np.arange(n) / n, 1.0 / n
+# ---------------------------------------------------------------------------
+# Grid, matrices and the basic pieces of the equation
+# ---------------------------------------------------------------------------
+
+def make_grid(n):
+    """Return the n periodic grid points on [0, 1) and the spacing h."""
+    n = check_grid_size(n)
+    x = np.arange(n) / n          # 0, 1/n, 2/n, ..., (n-1)/n
+    h = 1.0 / n
+    return x, h
 
 
-def periodic_laplacian(n: int) -> csr_matrix:
-    """Return the sparse centered second difference, including wraparound."""
-    n = _grid_size(n)
-    _, h = grid(n)
-    # Offsets ±(n-1) put the two missing neighbours in the corners.
-    return diags(
-        [1.0, 1.0, -2.0, 1.0, 1.0], [-(n - 1), -1, 0, 1, n - 1],
-        shape=(n, n), format="csr",
-    ) / h**2
+def laplacian_matrix(n):
+    """Build the periodic second-difference matrix D (a sparse n x n matrix).
+
+    Row i computes (u[i-1] - 2*u[i] + u[i+1]) / h^2, where the indices wrap
+    around: the neighbour "before" point 0 is point n-1, and the neighbour
+    "after" point n-1 is point 0.
+    """
+    n = check_grid_size(n)
+    _, h = make_grid(n)
+
+    rows = []
+    columns = []
+    values = []
+    for i in range(n):
+        left = (i - 1) % n      # % n makes the index wrap around
+        right = (i + 1) % n
+        rows += [i, i, i]
+        columns += [left, i, right]
+        values += [1.0, -2.0, 1.0]
+
+    matrix = csr_matrix((values, (rows, columns)), shape=(n, n))
+    matrix.sort_indices()       # keep each row's columns in increasing order
+    return matrix / h**2
 
 
-def reaction(u: Array) -> Array:
-    values = np.asarray(u, dtype=float)
-    return values - values**3
+def reaction(u):
+    """Return the reaction term u - u^3 at every grid point."""
+    u = np.asarray(u, dtype=float)
+    return u - u**3
 
 
-def discrete_energy(u: Array, eps: float) -> float:
-    """Periodic rectangle rule, with one forward-difference edge per node."""
-    _positive_finite(eps, "eps")
-    u = _vector(u, "u", min_size=3)
+def discrete_energy(u, eps):
+    """Approximate the Allen-Cahn energy of the grid values u.
+
+    E[u] = integral over [0, 1) of  eps^2/2 * (du/dx)^2 + (u^2 - 1)^2 / 4
+
+    The slope du/dx is replaced by (u[j+1] - u[j]) / h on each grid edge
+    (wrapping around at the end), and the integral by h times a sum.
+    """
+    check_positive(eps, "eps")
+    u = to_vector(u, "u", min_size=3)
     h = 1.0 / len(u)
-    gradient = (np.roll(u, -1) - u) / h   
-    '''Produces the next neighbour and supplies one forward difference per edge. '''
-    density = 0.5 * eps**2 * gradient**2 + 0.25 * (u**2 - 1)**2
-    return float(h * np.sum(density))
+
+    next_u = np.roll(u, -1)               # next_u[j] = u[j+1], wrapping around
+    slopes = (next_u - u) / h
+    gradient_part = 0.5 * eps**2 * slopes**2
+    potential_part = 0.25 * (u**2 - 1) ** 2
+    return float(h * np.sum(gradient_part + potential_part))
 
 
-def l2_error(u: ArrayLike, exact: ArrayLike) -> float:
-    """Discrete L2 norm on the unit interval."""
-    u = _vector(u, "u")
-    exact = np.asarray(exact, dtype=float)
-    if exact.ndim == 0:
+def l2_error(u, exact):
+    """Return the discrete L2 distance sqrt(mean((u - exact)^2)).
+
+    On the unit interval with h = 1/n this equals sqrt(h * sum(diff^2)).
+    `exact` may be a single number or an array the same length as u.
+    """
+    u = to_vector(u, "u")
+
+    if np.ndim(exact) == 0:
         if not np.isfinite(exact):
             raise ValueError("exact must contain only finite values.")
-        exact = np.full_like(u, exact)
+        exact = np.full_like(u, float(exact))
     else:
-        exact = _vector(exact, "exact")
+        exact = to_vector(exact, "exact")
+
     if u.shape != exact.shape:
         raise ValueError("u and exact must have the same shape.")
-    return float(np.sqrt(np.mean((u - exact)**2)))
+
+    difference = u - exact
+    return float(np.sqrt(np.mean(difference**2)))
 
 
-def stepper(n: int, eps: float, dt: float, method: str) -> Advance:
-    """Build a fixed-step update accepting old u and optional old-time source."""
-    n = _grid_size(n)
-    _positive_finite(eps, "eps")
-    _positive_finite(dt, "dt")
-    diffusion = eps**2 * periodic_laplacian(n)
-    if method == "explicit":
-        def advance(u: Array, source: ArrayLike = 0.0) -> Array:
-            u = np.asarray(u, dtype=float)
-            if u.shape != (n,):
-                raise ValueError(f"u must be a one-dimensional array of length {n}.")
-            source = _step_source(source, n)
-            return u + dt * (diffusion @ u + reaction(u) + source)
-    elif method == "semi-implicit":
-        # Same matrix at every step. Only the right-hand side changes.
-        lu = splu((eye(n, format="csc") - dt * diffusion).tocsc())
+# ---------------------------------------------------------------------------
+# Time stepping
+# ---------------------------------------------------------------------------
 
-        def advance(u: Array, source: ArrayLike = 0.0) -> Array:
-            u = np.asarray(u, dtype=float)
-            if u.shape != (n,):
-                raise ValueError(f"u must be a one-dimensional array of length {n}.")
-            source = _step_source(source, n)
-            return lu.solve(u + dt * (reaction(u) + source))
-    else:
+def check_source(source, n):
+    """A source must be one number or one value per grid point."""
+    source = np.asarray(source, dtype=float)
+    if source.ndim != 0 and source.shape != (n,):
+        raise ValueError(
+            f"source must be a scalar or a one-dimensional array of length {n}."
+        )
+    return source
+
+
+def make_time_stepper(n, eps, dt, method):
+    """Return a function take_step(u, source) that advances u by one step dt."""
+    n = check_grid_size(n)
+    check_positive(eps, "eps")
+    check_positive(dt, "dt")
+    if method not in METHODS:
         raise ValueError(f"Unknown time method: {method}")
-    return advance
+
+    diffusion = eps**2 * laplacian_matrix(n)
+
+    if method == "semi-implicit":
+        # The matrix (I - dt * diffusion) is the same on every step,
+        # so we factor it once here and reuse the factorization each step.
+        system_matrix = identity(n, format="csc") - dt * diffusion
+        solver = splu(system_matrix.tocsc())
+
+    def take_step(u, source=0.0):
+        u = np.asarray(u, dtype=float)
+        if u.shape != (n,):
+            raise ValueError(f"u must be a one-dimensional array of length {n}.")
+        source = check_source(source, n)
+
+        if method == "explicit":
+            return u + dt * (diffusion @ u + reaction(u) + source)
+
+        # Semi-implicit: solve (I - dt * diffusion) u_new = right_hand_side.
+        right_hand_side = u + dt * (reaction(u) + source)
+        return solver.solve(right_hand_side)
+
+    return take_step
 
 
 @dataclass
-class Run:
-    u: Array
-    dt: float
-    t: float
-    completed: bool
-    escaped: bool
-    peak: float
-    times: Array
-    energies: Array
-    snapshots: dict[float, Array]
+class SimulationResult:
+    """Everything recorded during one call to run_simulation."""
+
+    final_u: np.ndarray        # solution at the last time reached
+    dt: float                  # the time step actually used
+    time_reached: float        # final time if completed, earlier if stopped
+    completed: bool            # True if the run reached the final time
+    escaped: bool              # True if max|u| ever went above ESCAPE_LIMIT
+    max_abs_u: float           # the largest |u| seen during the run
+    times: np.ndarray          # times where energy was recorded (may be empty)
+    energies: np.ndarray       # the energy at those times (may be empty)
+    snapshots: dict = field(default_factory=dict)  # {time: copy of u}
 
 
-def evolve(
-    initial: Array, eps: float, final_time: float, nsteps: int, method: str,
-    source: Source | None = None, *, record_energy: bool = False,
-    snapshot_steps: tuple[int, ...] = (),
-) -> Run:
-    """Take nsteps equal steps to final_time, unless the guard stops the run.
+def run_simulation(
+    initial_u,
+    eps,
+    final_time,
+    num_steps,
+    method,
+    source=None,
+    record_energy=False,
+    snapshot_steps=(),
+):
+    """Take num_steps equal time steps from t = 0 to t = final_time.
 
-    'escaped' means max |u| exceeded 2 initially or on a step, or a
-    nonfinite value occurred. The separate guard stops at max |u| > 10 or
-    nonfinite data. Both cutoffs are diagnostics, not stability theorems.
+    Arguments
+    ---------
+    initial_u      : starting values on the grid (at least 3 points)
+    eps            : interface-width parameter epsilon
+    final_time     : the time to stop at
+    num_steps      : how many equal steps to take (dt = final_time / num_steps)
+    method         : "explicit" or "semi-implicit"
+    source         : optional function source(t) giving forcing at time t
+    record_energy  : if True, store the energy after every step
+    snapshot_steps : step numbers (0 to num_steps) at which to save a copy of u
+
+    Safety guards: the run is marked "escaped" if max|u| goes above 2, and it
+    is stopped early if max|u| goes above 10 or a value becomes inf/NaN.
     """
-    if isinstance(nsteps, bool) or not isinstance(nsteps, Integral) or nsteps < 1:
+    if not is_whole_number(num_steps) or num_steps < 1:
         raise ValueError("nsteps must be a positive integer.")
-    _positive_finite(final_time, "final_time")
-    u = _vector(initial, "initial", min_size=3).copy()
-    if any(
-        isinstance(k, bool) or not isinstance(k, Integral) or k < 0 or k > nsteps
-        for k in snapshot_steps
-    ):
-        raise ValueError("snapshot_steps must contain integer step indices from 0 to nsteps.")
-    dt = final_time / nsteps
-    advance = stepper(len(u), eps, dt, method)
-    times = [0.0] if record_energy else []
-    energies = [discrete_energy(u, eps)] if record_energy else []
-    wanted = set(snapshot_steps)
-    snapshots = {0.0: u.copy()} if 0 in wanted else {}
-    peak = float(np.max(np.abs(u)))
-    escaped, completed = peak > 2, peak <= 10
-    last_t = 0.0
-    step_indices = range(1, nsteps + 1) if completed else ()
-    for k in step_indices:
-        forcing = 0.0 if source is None else _step_source(source((k - 1) * dt), len(u))
-        with np.errstate(over="ignore", invalid="ignore"):
-            trial = advance(u, forcing)
-        magnitude = float(np.max(np.abs(trial)))
-        if not np.isfinite(magnitude):
-            escaped, completed, peak = True, False, np.inf
-            break
-        u, last_t = trial, k * dt
-        peak = max(peak, magnitude)
-        escaped |= magnitude > 2
-        if record_energy:
-            times.append(last_t)
-            energies.append(discrete_energy(u, eps))
-        if k in wanted:
-            snapshots[last_t] = u.copy()
-        if magnitude > 10:
-            completed = False
-            break
-    return Run(
-        u, dt, last_t, completed, escaped, peak, np.asarray(times),
-        np.asarray(energies), snapshots,
+    check_positive(final_time, "final_time")
+
+    u = to_vector(initial_u, "initial", min_size=3).copy()
+
+    for step in snapshot_steps:
+        if not is_whole_number(step) or step < 0 or step > num_steps:
+            raise ValueError(
+                "snapshot_steps must contain integer step indices from 0 to nsteps."
+            )
+
+    dt = final_time / num_steps
+    take_step = make_time_stepper(len(u), eps, dt, method)
+
+    # Lists that fill up as the run goes.
+    times = []
+    energies = []
+    if record_energy:
+        times.append(0.0)
+        energies.append(discrete_energy(u, eps))
+
+    snapshots = {}
+    if 0 in snapshot_steps:
+        snapshots[0.0] = u.copy()
+
+    # Check the starting values against the safety limits.
+    max_abs_u = float(np.max(np.abs(u)))
+    escaped = max_abs_u > ESCAPE_LIMIT
+    completed = max_abs_u <= STOP_LIMIT
+    time_reached = 0.0
+
+    if completed:  # only start stepping if the initial data is not too large
+        for step in range(1, num_steps + 1):
+            old_time = (step - 1) * dt
+            if source is None:
+                forcing = 0.0
+            else:
+                forcing = source(old_time)
+
+            # Overflow warnings are expected for unstable runs; we detect the
+            # resulting inf/NaN values ourselves just below.
+            with np.errstate(over="ignore", invalid="ignore"):
+                new_u = take_step(u, forcing)
+
+            largest = float(np.max(np.abs(new_u)))
+
+            # Stop straight away if the numbers blew up to inf or NaN.
+            if not np.isfinite(largest):
+                escaped = True
+                completed = False
+                max_abs_u = np.inf
+                break
+
+            u = new_u
+            time_reached = step * dt
+            max_abs_u = max(max_abs_u, largest)
+            if largest > ESCAPE_LIMIT:
+                escaped = True
+
+            if record_energy:
+                times.append(time_reached)
+                energies.append(discrete_energy(u, eps))
+
+            if step in snapshot_steps:
+                snapshots[time_reached] = u.copy()
+
+            # Stop early if the solution has grown far too large.
+            if largest > STOP_LIMIT:
+                completed = False
+                break
+
+    return SimulationResult(
+        final_u=u,
+        dt=dt,
+        time_reached=time_reached,
+        completed=completed,
+        escaped=escaped,
+        max_abs_u=max_abs_u,
+        times=np.asarray(times),
+        energies=np.asarray(energies),
+        snapshots=snapshots,
     )
 
 
-def exact_uniform(a: float, t: float) -> float:
-    """Exact uniform solution: u^2 solves the logistic equation."""
+# ---------------------------------------------------------------------------
+# Exact and manufactured solutions used for testing
+# ---------------------------------------------------------------------------
+
+def exact_uniform_solution(a, t):
+    """Exact solution of u' = u - u^3 with u(0) = a.
+
+    Formula: u(t) = a / sqrt(a^2 + (1 - a^2) * exp(-2t)).
+
+    The two branches below are the same formula rearranged so that it stays
+    accurate (no overflow or cancellation) for both small and large |a|.
+    np.expm1(z) computes exp(z) - 1 accurately when z is small.
+    """
     if not np.isfinite(a):
         raise ValueError("a must be finite.")
     if not np.isfinite(t) or t < 0:
@@ -200,48 +356,92 @@ def exact_uniform(a: float, t: float) -> float:
         return float(a)
     if a == 0:
         return 0.0
+
     decay = np.exp(-2 * t)
+    one_minus_decay = -np.expm1(-2 * t)      # equals 1 - exp(-2t)
+
     if abs(a) >= 1:
-        denominator_squared = -np.expm1(-2 * t) + decay * (1 / a) ** 2
-        return float(np.copysign(1 / np.sqrt(denominator_squared), a))
-    denominator_squared = a**2 * -np.expm1(-2 * t) + decay
-    return float(a / np.sqrt(denominator_squared))
+        # Divide top and bottom by a: u = sign(a) / sqrt((1 - decay) + decay/a^2)
+        bottom_squared = one_minus_decay + decay * (1 / a) ** 2
+        result = np.copysign(1 / np.sqrt(bottom_squared), a)
+    else:
+        bottom_squared = a**2 * one_minus_decay + decay
+        result = a / np.sqrt(bottom_squared)
+
+    return float(result)
 
 
-def manufactured(x: Array, t: float) -> Array:
-    """A smooth periodic profile with both spatial and temporal variation."""
+def manufactured_solution(x, t):
+    """A smooth, chosen solution w(x, t) = 0.4 * exp(-t) * sin(2*pi*x)."""
     return 0.4 * np.exp(-t) * np.sin(2 * np.pi * x)
 
 
-def manufactured_source(
-    x: Array, eps: float, *, laplacian: csr_matrix | None = None,
-) -> Source:
-    """Source for the PDE (analytic u_xx) or fixed-grid ODE (discrete D u)."""
-    _positive_finite(eps, "eps")
-    x = _vector(x, "x")
+def manufactured_source(x, eps, laplacian=None):
+    """Return a function source(t) that makes w(x, t) an exact solution.
+
+    We need f = w_t - eps^2 * w_xx - R(w), with w_t = -w.
+
+    * laplacian=None  -> use the exact second derivative w_xx = -(2*pi)^2 * w.
+                         Then w solves the forced PDE (used for the space test).
+    * laplacian=D     -> use the grid's second-difference matrix D @ w instead.
+                         Then w solves the forced grid ODE exactly, so there is
+                         no spatial error at all (used for the time test).
+    """
+    check_positive(eps, "eps")
+    x = to_vector(x, "x")
     if laplacian is not None and laplacian.shape != (len(x), len(x)):
         raise ValueError("laplacian must have one row and column per grid point.")
 
-    def source(t: float) -> Array:
-        u = manufactured(x, t)
-        uxx = -(2 * np.pi)**2 * u if laplacian is None else laplacian @ u
-        return -u - eps**2 * uxx - reaction(u)
+    def source(t):
+        w = manufactured_solution(x, t)
+        w_t = -w
+        if laplacian is None:
+            w_xx = -(2 * np.pi) ** 2 * w
+        else:
+            w_xx = laplacian @ w
+        return w_t - eps**2 * w_xx - reaction(w)
+
     return source
 
 
-def diffusion_and_reaction_limits(n: int, eps: float) -> tuple[float, float]:
-    """Explicit linear limits: diffusion only, and linearized about u=±1."""
-    n = _grid_size(n)
-    _positive_finite(eps, "eps")
-    _, h = grid(n)
-    # Even n gives exactly 4/h²; floor(n/2) also covers odd grids.
-    qmax = 4 * eps**2 * np.sin(np.pi * (n // 2) / n)**2 / h**2  
-    '''Calculates the magnitude of the most negative diffusion eigenvalue—the grid mode that most restricts explicit Euler. The sine formula handles both odd and even grid sizes.'''
-    return float(2 / qmax), float(2 / (qmax + 2))
+def smooth_initial_profile(x):
+    """The smooth starting profile used in the nonlinear studies."""
+    first_wave = 0.85 * np.sin(2 * np.pi * x)
+    second_wave = 0.10 * np.cos(4 * np.pi * x)
+    return first_wave + second_wave
 
 
-def energy_rises(energies: Array) -> int:
-    """Count upward steps above a roundoff tolerance; test unforced runs only."""
-    energies = _vector(energies, "energies", min_size=0)
-    tolerance = 1e-12 * np.maximum(1.0, np.abs(energies[:-1]))
-    return int(np.count_nonzero(np.diff(energies) > tolerance))
+# ---------------------------------------------------------------------------
+# Stability limits and energy checks
+# ---------------------------------------------------------------------------
+
+def explicit_time_step_limits(n, eps):
+    """Return (diffusion_only_limit, diffusion_plus_reaction_limit) for explicit Euler.
+
+    The largest diffusion eigenvalue is q_max = 4 eps^2 / h^2 * sin^2(pi*(n//2)/n),
+    which works for both odd and even n. Near u = +-1 the reaction adds -2, so:
+
+        diffusion only:          dt <= 2 / q_max
+        diffusion + reaction:    dt <= 2 / (q_max + 2)
+    """
+    n = check_grid_size(n)
+    check_positive(eps, "eps")
+    _, h = make_grid(n)
+
+    largest_eigenvalue = 4 * eps**2 * np.sin(np.pi * (n // 2) / n) ** 2 / h**2
+    diffusion_limit = 2 / largest_eigenvalue
+    combined_limit = 2 / (largest_eigenvalue + 2)
+    return float(diffusion_limit), float(combined_limit)
+
+
+def count_energy_rises(energies):
+    """Count the steps where energy went UP by more than roundoff.
+
+    For the unforced equation the true energy never increases, so any rise
+    bigger than a tiny tolerance is a warning sign.
+    """
+    energies = to_vector(energies, "energies", min_size=0)
+    old_values = energies[:-1]
+    changes = np.diff(energies)                      # energies[k+1] - energies[k]
+    tolerance = 1e-12 * np.maximum(1.0, np.abs(old_values))
+    return int(np.count_nonzero(changes > tolerance))
