@@ -19,11 +19,14 @@ from allen_cahn import (  # noqa: E402
     discrete_energy,
     exact_uniform_solution,
     explicit_time_step_limits,
+    fourier_amplification,
     l2_error,
     laplacian_matrix,
     make_grid,
     manufactured_solution,
     manufactured_source,
+    max_error,
+    predicted_amplification,
     run_simulation,
     smooth_initial_profile,
 )
@@ -48,7 +51,7 @@ def test_laplacian_wraps_around_and_kills_constants():
 
 
 @pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("phase", [-1.0, 1.0])
+@pytest.mark.parametrize("phase", [-1.0, 0.0, 1.0])
 def test_constant_equilibria_stay_put(method, phase):
     result = run_simulation(np.full(32, phase), 0.08, 0.25, 32, method)
     assert result.completed and not result.escaped
@@ -149,3 +152,28 @@ def test_huge_start_is_stopped_before_any_step():
     result = run_simulation(np.full(8, 20.0), 0.1, 1.0, 4, "explicit")
     assert not result.completed and result.escaped
     assert result.time_reached == 0.0
+
+
+def test_max_error():
+    assert max_error([1.0, 2.0, 3.0], [1.0, 2.5, 2.0]) == 1.0
+    assert max_error([1.0, 2.0], 1.5) == 0.5
+    with pytest.raises(ValueError):
+        max_error([1.0, 2.0], [1.0, 2.0, 3.0])
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_fourier_amplification_matches_theory(method):
+    n, eps = 64, 0.04
+    _, limit = explicit_time_step_limits(n, eps)
+    steps = [0.5 * limit, 1.05 * limit] if method == "explicit" else [0.25, 0.75, 1.2]
+    for dt in steps:
+        for k in (0, 1, 16, 32):
+            measured = fourier_amplification(n, eps, dt, k, method)
+            predicted = predicted_amplification(n, eps, dt, k, method)
+            assert measured == pytest.approx(predicted, abs=5e-7)
+
+
+def test_semi_implicit_reaction_bounds_do_not_depend_on_h():
+    for n in (32, 256):
+        assert predicted_amplification(n, 0.04, 0.5, 0, "semi-implicit") == 0.0
+        assert predicted_amplification(n, 0.04, 1.0, 0, "semi-implicit") == -1.0
