@@ -18,6 +18,11 @@ The question is how much the implicit diffusion extends the usable time step,
 and whether the larger steps still give accurate answers and decreasing
 discrete energy.
 
+The full plan is in the [project proposal](<Final Project Proposal(MATH6201).pdf>) and the
+progress so far in the [check-in report](<Project Check-In.pdf>).
+
+![Summary figure: convergence, stability probe, time-step sweep, energy histories and solution profiles](allen_cahn_report_figures.png)
+
 ## Project files
 
 | File | What it does |
@@ -29,6 +34,8 @@ discrete energy.
 | `tests/test_allen_cahn.py` | Fast automated tests (pytest), including the numbers reported in the check-in. |
 | `allen_cahn_report_figures.png` / `.svg` | The figure sheet written by the last notebook cell. |
 | `requirements.txt` | Python packages needed. |
+| `Final Project Proposal(MATH6201).pdf` | The original project proposal. |
+| `Project Check-In.pdf` | The November progress check-in. |
 
 ## Setup
 
